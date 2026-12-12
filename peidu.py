@@ -22,9 +22,11 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import tkinter as tk
+import uuid
 from tkinter import filedialog, messagebox, simpledialog, ttk
 from urllib.parse import quote, urlsplit
 
@@ -41,7 +43,7 @@ if os.path.isdir(_VENDOR) and _VENDOR not in sys.path:
     sys.path.insert(0, _VENDOR)
 
 import requests
-from PIL import Image, ImageGrab
+from PIL import Image, ImageDraw, ImageGrab
 
 CONFIG_PATH = os.path.join(APP_DIR, "config.json")
 PROMPTS_PATH = os.path.join(APP_DIR, "prompts.json")
@@ -49,7 +51,7 @@ LOG_PATH = os.path.join(APP_DIR, "peidu.log")
 CACHE_DIR = os.path.join(APP_DIR, "images")
 MATH_DIR = os.path.join(CACHE_DIR, "math")
 
-VERSION = "1.1.12"     # 发版只改这一处：窗口标题 / 顶栏 / 托盘提示 一起变
+VERSION = "1.1.14"     # 发版只改这一处：窗口标题 / 顶栏 / 托盘提示 一起变
 
 # 公式里夹中文时 mathtext 默认字体没有汉字，会画成方框；这类表达式换微软雅黑字体集
 CJK_RE = re.compile(r"[⺀-鿿＀-￯]")
@@ -606,6 +608,67 @@ def image_to_data_url(img, max_w=1600, quality=85):
     return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode()
 
 
+def model_connection(prov):
+    base = prov["base"].rstrip("/")
+    parts = urlsplit(base)
+    host = parts.hostname or ""
+    if not host or parts.scheme not in ("http", "https"):
+        raise ValueError("请填写有效的 HTTP 或 HTTPS 模型地址")
+    if host == "localhost":
+        base = base.replace("//localhost", "//127.0.0.1", 1)
+    url = base + ("/chat/completions" if base.endswith("/v1") else "/v1/chat/completions")
+    headers = {"Authorization": "Bearer " + prov.get("key", ""), "Content-Type": "application/json"}
+    local = (host in ("localhost", "127.0.0.1", "::1")
+             or host.startswith(("192.168.", "10.", "172.")))
+    proxies = {"http": "", "https": "", "all": ""} if local else None
+    return url, headers, proxies
+
+
+def image_unsupported(text):
+    text = text.lower()
+    return any(x in text for x in (
+        "image input is not supported", "does not support image", "does not support vision",
+        "image inputs are not supported", "image input not supported", "unsupported image input",
+        "only text is supported", "only supports text", "image_url is only supported",
+        "model is not multimodal", "不支持图片", "不支持图像", "不支持视觉",
+    ))
+
+
+def test_model(prov, image=False):
+    """Use the configured model with a harmless sample. Return a capability only when verified."""
+    url, headers, proxies = model_connection(prov)
+    content = "请简短回复 OK。"
+    if image:
+        content = [
+            {"type": "text", "text": "What is the dominant color in this image? Reply with only its English name."},
+            {"type": "image_url", "image_url": {"url": image_to_data_url(Image.new("RGB", (128, 128), "blue"))}},
+        ]
+    payload = {
+        **(prov.get("params") or {}),
+        "model": prov["model"], "messages": [{"role": "user", "content": content}],
+        "stream": False, "temperature": 0.0,
+    }
+    with requests.post(url, json=payload, headers=headers, timeout=(5, 25), proxies=proxies) as resp:
+        if resp.status_code != 200:
+            if image and image_unsupported(resp.text[:4000]):
+                return "模型明确拒绝图片", "text"
+            return {
+                401: "认证失败，请检查 API Key", 403: "服务拒绝访问，请检查权限",
+                404: "找不到接口或模型，请检查地址和模型名", 429: "请求受限，请稍后再试",
+            }.get(resp.status_code, "测试失败（HTTP %d）" % resp.status_code), None
+        try:
+            answer = resp.json()["choices"][0]["message"]["content"]
+        except (ValueError, KeyError, IndexError, TypeError):
+            return "接口没有返回可识别的回答", None
+        if not isinstance(answer, str) or not answer.strip():
+            return "模型没有返回文字", None
+        if image:
+            if re.fullmatch(r"[\s*\"']*blue[\s.*!\"']*", answer, re.IGNORECASE):
+                return "图片测试通过", "image"
+            return "模型有回复，但未正确识别测试图颜色", None
+        return "文字测试通过", None
+
+
 def _png_bytes(img):
     buf = io.BytesIO()
     img.save(buf, format="PNG")
@@ -708,19 +771,142 @@ def clean_image_cache():
     return n
 
 
-def _math_png(expr, color, size=10, dpi=96, max_w=0, bg=None):
-    """渲染一条公式成 PNG（背景已按 bg 压平），返回路径；失败返回 None。
+_MATH_LAYOUTS = r"alignedat|aligned|align\*?|gathered|gather\*?|split|[pbBvV]?matrix|cases"
+_MATH_BLOCK = re.compile(
+    r"(?P<before>(?:(?!\\begin\{).)*?)\\begin\{(?P<env>" + _MATH_LAYOUTS + r")\}"
+    r"(?P<body>.*?)\\end\{(?P=env)\}(?P<after>(?:(?!\\begin\{).)*)", re.DOTALL,
+)
+_MATH_BARE_BLOCK = re.compile(
+    r"\\begin\{(?P<env>" + _MATH_LAYOUTS + r")\}.*?\\end\{(?P=env)\}", re.DOTALL,
+)
 
-    matplotlib 的 mathtext 只能出「白底 + 彩字」，这里把白底当透明度用：
-    灰度取反就是 alpha，颜色统一换成前景色，边缘抗锯齿就不会有白边。
-    """
-    fixed = _math_fix(expr)
-    if not fixed:
+
+def _math_cells(body):
+    """Split rows and columns at the outer group level."""
+    rows, row, cell = [], [], []
+    depth = 0
+    i = 0
+    while i < len(body):
+        char = body[i]
+        if char == "\\" and i + 1 < len(body) and body[i + 1] in "\\&{}":
+            if depth == 0 and body[i + 1] == "\\":
+                row.append("".join(cell).strip())
+                rows.append(row)
+                row, cell = [], []
+                i += 2
+                spacing = re.match(r"\s*\[[^\]\n]*\]", body[i:])
+                if spacing:
+                    i += spacing.end()
+                continue
+            cell.append(body[i:i + 2])
+            i += 2
+            continue
+        if char == "{" or char == "}":
+            depth += 1 if char == "{" else -1
+        if depth == 0 and char == "&":
+            row.append("".join(cell).strip())
+            cell = []
+        else:
+            cell.append(char)
+        i += 1
+    row.append("".join(cell).strip())
+    if any(row):
+        rows.append(row)
+    return rows
+
+
+def _math_delimiter(mark, height, width, ink):
+    image = Image.new("RGBA", (width, height))
+    draw = ImageDraw.Draw(image)
+    right, bottom, mid = width - 1, height - 1, height // 2
+    center, weight = width // 2, max(1, width // 6)
+    if mark == "(":
+        draw.arc((1, 0, 2 * right, bottom), 90, 270, fill=ink, width=weight)
+    elif mark == "[":
+        draw.line([(right, 0), (1, 0), (1, bottom), (right, bottom)], fill=ink, width=weight)
+    elif mark == "{":
+        draw.line([(right, 0), (center, 2), (center, mid - 2), (1, mid),
+                   (center, mid + 2), (center, bottom - 2), (right, bottom)],
+                  fill=ink, width=weight, joint="curve")
+    else:
+        draw.line([(center, 0), (center, bottom)], fill=ink, width=weight)
+        if mark == "‖":
+            draw.line([(1, 0), (1, bottom)], fill=ink, width=weight)
+    return image
+
+
+def _math_block_image(block, color, size, dpi):
+    env, body = block["env"], block["body"]
+    if "\\begin{" in body:
         return None
-    key = hashlib.md5(("v2|%s|%s|%s|%s|%d|%s" % (fixed, color, size, dpi, max_w, bg)).encode("utf-8")).hexdigest()
-    path = os.path.join(MATH_DIR, key + ".png")
-    if os.path.exists(path):
-        return path
+    if env == "alignedat":
+        body = re.sub(r"^\s*\{\d+\}", "", body, count=1)
+    body = re.sub(r"\\(?:nonumber|notag)\b", "", body)
+    rows = _math_cells(body)
+    if not rows or len(rows) > 40 or max(map(len, rows)) > 16:
+        return None
+    em = max(10, round(size * dpi / 72))
+    gap = max(4, em // (2 if env.endswith("matrix") else 4))
+    pictures = []
+    for row in rows:
+        rendered = []
+        for cell in row:
+            fixed = _math_fix(cell)
+            picture = _math_single_image(fixed, color, size, dpi) if fixed else None
+            if fixed and picture is None:
+                return None
+            rendered.append(picture)
+        pictures.append(rendered)
+    columns = max(map(len, pictures))
+    widths = [max((row[i].width for row in pictures if i < len(row) and row[i]), default=0)
+              for i in range(columns)]
+    heights = [max(em, max((im.height for im in row if im), default=0)) for row in pictures]
+    width = sum(widths) + gap * (columns - 1)
+    height = sum(heights) + gap * (len(rows) - 1)
+    if not width:
+        return None
+    grid = Image.new("RGBA", (width, height))
+    y = 0
+    for row, row_height in zip(pictures, heights):
+        x = 0
+        for i, im in enumerate(row):
+            if im:
+                slack = widths[i] - im.width
+                if env.startswith("align") or env == "split":
+                    offset = slack if i % 2 == 0 else 0
+                else:
+                    offset = 0 if env == "cases" else slack // 2
+                grid.alpha_composite(im, (x + offset, y + (row_height - im.height) // 2))
+            x += widths[i] + gap
+        y += row_height + gap
+    pieces = [grid]
+    mark = {"pmatrix": "(", "bmatrix": "[", "Bmatrix": "{", "vmatrix": "|",
+            "Vmatrix": "‖", "cases": "{"}.get(env)
+    if mark:
+        delim = _math_delimiter(mark, height, max(5, em // 2), _rgba(color))
+        pieces.insert(0, delim)
+        if env != "cases":
+            pieces.append(delim.transpose(Image.Transpose.FLIP_LEFT_RIGHT))
+    for field in ("before", "after"):
+        fixed = _math_fix(block[field])
+        if fixed:
+            part = _math_single_image(fixed, color, size, dpi)
+            if part is None:
+                return None
+            if field == "before":
+                pieces.insert(0, part)
+            else:
+                pieces.append(part)
+    height = max(part.height for part in pieces)
+    output = Image.new("RGBA", (sum(part.width for part in pieces) + gap * (len(pieces) - 1), height))
+    x = 0
+    for part in pieces:
+        output.alpha_composite(part, (x, (height - part.height) // 2))
+        x += part.width + gap
+    return output
+
+
+def _math_single_image(fixed, color, size, dpi):
     try:
         from matplotlib.font_manager import FontProperties
         from matplotlib.mathtext import math_to_image
@@ -750,16 +936,36 @@ def _math_png(expr, color, size=10, dpi=96, max_w=0, bg=None):
         return None
     im = Image.new("RGBA", gray.size, _rgba(color))
     im.putalpha(alpha)
-    im = im.crop(box)
+    return im.crop(box)
+
+
+def _math_png(expr, color, size=10, dpi=96, max_w=0, bg=None):
+    """渲染一条公式成 PNG（背景已按 bg 压平），返回路径；失败返回 None。
+
+    matplotlib 的 mathtext 只能出「白底 + 彩字」，这里把白底当透明度用：
+    灰度取反就是 alpha，颜色统一换成前景色，边缘抗锯齿就不会有白边。
+    """
+    expr = expr.strip()
+    block = _MATH_BLOCK.fullmatch(expr)
+    fixed = None if block else _math_fix(expr)
+    if not block and not fixed:
+        return None
+    key = hashlib.md5(("v3|%s|%s|%s|%s|%d|%s" % (expr, color, size, dpi, max_w, bg)).encode("utf-8")).hexdigest()
+    path = os.path.join(MATH_DIR, key + ".png")
+    if os.path.exists(path):
+        return path
+    if block:
+        im = _math_block_image(block, color, size, dpi)
+    else:
+        im = _math_single_image(fixed, color, size, dpi)
+    if im is None:
+        return None
     if max_w and im.width > max_w:
         im = im.resize((int(max_w), max(1, int(im.height * max_w / im.width))), Image.LANCZOS)
     pad = max(2, int(round(size * dpi / 72 * 0.12)))
     canvas = Image.new("RGBA", (im.width + pad * 2, im.height + pad),
                        _rgba(bg) if bg else (0, 0, 0, 0))
-    if bg:                                     # Tk 把透明像素画成白色，先按背景色压平
-        canvas.alpha_composite(im, (pad, 0))
-    else:
-        canvas.paste(im, (pad, 0), im)
+    canvas.alpha_composite(im, (pad, 0))
     try:
         os.makedirs(MATH_DIR, exist_ok=True)
         canvas.save(path, "PNG")
@@ -812,6 +1018,14 @@ def _md_segments(text):
                 if text.startswith("\n", i):        # 块级公式自带换行，别再多插一行
                     i += 1
                 continue
+        block = _MATH_BARE_BLOCK.match(text, i) if text.startswith("\\begin{", i) else None
+        if block:
+            flush()
+            segs.append(("math", "display", block.group(0)))
+            i = block.end()
+            if text.startswith("\n", i):
+                i += 1
+            continue
         if text.startswith("\\(", i):
             j = text.find("\\)", i + 2)
             if j > i + 2:
@@ -1195,7 +1409,7 @@ def _extract_keywords(prov, img, timeout=90):
 def wiki_context(base, query, max_articles=2, fallback="", proxy=""):
     """搜索 + 取正文，拼成给模型看的【维基资料】。
 
-    返回 (资料文本, 条目名列表, 来源说明)。主地址没结果或连不上时再试备用地址
+    返回 (资料文本, (条目名, 链接)列表, 来源说明)。主地址没结果或连不上时再试备用地址
     （默认官方维基）；官方维基在国内要代理，代理地址由 wiki_proxy 配置提供。
     """
     queries = [query] if isinstance(query, str) else [q for q in query if q]
@@ -1237,7 +1451,7 @@ def wiki_context(base, query, max_articles=2, fallback="", proxy=""):
                     break
             if direct:
                 return ("【维基资料】\n" + EXCERPT_NOTE + "【条目：%s】（节选）\n%s" % direct,
-                        [direct[0]], "本地 Kiwix")
+                        [(direct[0], b + "/content/%s/%s" % (book, quote(direct[0], safe="/")))], "本地 Kiwix")
         hits = []
         for lang in ("zho", "eng"):
             for qv in variants[:8]:
@@ -1298,7 +1512,10 @@ def wiki_context(base, query, max_articles=2, fallback="", proxy=""):
                 continue                  # 简繁两条通常是同一个条目，别重复占名额
             seen_bodies.add(key)
             parts.append("【条目：%s】（节选）\n%s" % (h["title"], body))
-            srcs.append(h["title"])
+            href = h["href"]
+            if not href.startswith(("http://", "https://")):
+                href = b + "/" + href.lstrip("/")
+            srcs.append((h["title"], href))
         if parts:
             label = "官方维基" if kind == "mediawiki" else "本地 Kiwix"
             return ("【维基资料】\n" + EXCERPT_NOTE + "\n\n".join(parts)), srcs, label
@@ -1350,6 +1567,8 @@ class RegionPicker:
         self.root.after(140, lambda: self.grab(box))
 
     def grab(self, box):
+        if not self.win.winfo_exists():
+            return
         try:
             full = ImageGrab.grab(bbox=(self.vx + box[0], self.vy + box[1],
                                         self.vx + box[2], self.vy + box[3]), all_screens=True)
@@ -1378,15 +1597,21 @@ class PeiduApp:
         provs = list(self.cfg.get("providers") or {})
         self.provider = self.cfg.get("default") if self.cfg.get("default") in provs else (provs[0] if provs else "")
         self.messages = []
+        self.pending_turn = None
+        self.turn_sources = {}
+        self.note_id = uuid.uuid4().hex
+        self.note_path = None
         self.quote_text = ""
         self.quote_image = None
         self.busy = False
         self.cancel_flag = threading.Event()
+        self.round_token = None
+        self.topic_token = object()
+        self.region_picker = None
         self.q = queue.Queue()
         self.tokens = 0
         self.t0 = 0.0
         self.stream_start = None
-        self.img_paths = []
         self.img_by_idx = {}
         self.img_saved = {}
         self.chat_imgs = []
@@ -1425,12 +1650,12 @@ class PeiduApp:
         tk.Label(head, text="陪读", bg=BG, fg=FG, font=("Microsoft YaHei UI", 14, "bold")).pack(side="left")
         tk.Label(head, text="v" + VERSION, bg=BG, fg=MUTED,
                  font=("Microsoft YaHei UI", 7)).pack(side="left", padx=(4, 0), pady=(7, 0))
-        self.model_var = tk.StringVar(value=self.provider)
-        cb = ttk.Combobox(head, textvariable=self.model_var, values=list(self.cfg.get("providers") or {}),
-                          width=9, state="readonly")
+        self.model_var = tk.StringVar()
+        cb = ttk.Combobox(head, textvariable=self.model_var, width=16, state="readonly")
         cb.pack(side="right")
-        cb.bind("<<ComboboxSelected>>", lambda e: self.set_provider(self.model_var.get()))
+        cb.bind("<<ComboboxSelected>>", self.select_provider)
         self.model_cb = cb
+        self.refresh_providers()
         self.pin_btn = tk.Button(head, text="📌 已锁定", bg=BG, fg=ACCENT, bd=0, font=FONT_S,
                                  activebackground=BG, activeforeground=FG, command=self.toggle_pin)
         self.pin_btn.pack(side="right", padx=(0, 10))
@@ -1526,6 +1751,8 @@ class PeiduApp:
                   activeforeground=FG, command=self.hide).pack(side="right", padx=(0, 10))
         tk.Button(foot, text="退出", bg=BG, fg=MUTED, bd=0, font=FONT_S, activebackground=BG,
                   activeforeground=ERR_FG, command=self.quit).pack(side="right")
+        self.retry_btn = tk.Button(foot, text="重试", bg=PANEL, fg=ACCENT, bd=0, font=FONT_S,
+                                   activebackground=BORDER, command=self.retry_turn)
         # 状态文字最后 pack：先让右侧按钮占好位，文字过长时被裁掉，不会盖住按钮
         self.status.pack(side="left", fill="x", expand=True)
 
@@ -1611,10 +1838,15 @@ class PeiduApp:
         except Exception as ex:
             log("重载热键失败: %r" % ex)
 
+    def select_provider(self, _event):
+        index = self.model_cb.current()
+        if index >= 0:
+            self.set_provider(list(self.cfg["providers"])[index])
+
     def set_provider(self, name):
         self.provider = name
-        self.model_var.set(name)
         self.cfg["default"] = name
+        self.refresh_providers()
         self.save_cfg()
 
     # ---------------- 锁定 / 提示词 / 参数
@@ -1662,14 +1894,18 @@ class PeiduApp:
         elif saved["quote"]:
             self.set_quote(text=saved["quote"])
         self.messages = saved["messages"]
-        if self.messages:
+        if self.messages or self.pending_turn:
             self.replay_chat()
+        if self.pending_turn:
+            self.show_retry(self.pending_turn["failure"])
         self.status.config(text="已切换到%s" % ("亮色" if new == "light" else "暗色"))
 
     def replay_chat(self):
         self._drop_code_btns()
         self.chat.configure(state="normal")
         self.chat.delete("1.0", "end")
+        self.chat_imgs.clear()
+        self.shot_at.clear()
         for idx, m in enumerate(self.messages):
             if m["role"] == "system":
                 continue
@@ -1691,6 +1927,9 @@ class PeiduApp:
             else:
                 self.chat.insert("end", "陪读：", "bot")
                 self.insert_markdown(c, "bot")
+                self.show_sources(self.turn_sources.get(idx))
+        if self.pending_turn:
+            self.show_pending_turn()
         self.chat.see("end")
         self.chat.configure(state="disabled")
 
@@ -1839,7 +2078,8 @@ class PeiduApp:
         fields = {}
         for key, label in [("base", "地址 Base URL"), ("model", "模型名"), ("key", "API Key")]:
             tk.Label(win, text=label, bg=BG, fg=MUTED, font=FONT_S).pack(anchor="w", padx=14, pady=(8, 2))
-            e = tk.Entry(win, bg=PANEL, fg=FG, insertbackground=FG, bd=0, font=FONT_S)
+            e = tk.Entry(win, bg=PANEL, fg=FG, insertbackground=FG, bd=0, font=FONT_S,
+                         show="*" if key == "key" else "")
             e.pack(fill="x", padx=14, ipady=5)
             fields[key] = e
 
@@ -1881,13 +2121,80 @@ class PeiduApp:
         tk.Button(sd_row, text="浏览…", bg=PANEL, fg=FG, bd=0, font=FONT_S, activebackground=BORDER,
                   activeforeground=FG, command=pick_dir).pack(side="left", padx=(8, 0))
 
-        tk.Label(win, text="附加请求参数（JSON 并入请求根对象；不能覆盖 model / messages / temperature / stream）",
+        tk.Label(win, text="附加请求参数（JSON 并入请求；model / messages / stream 由程序设定）",
                  bg=BG, fg=MUTED, font=FONT_S, wraplength=500, justify="left").pack(anchor="w", padx=14, pady=(10, 2))
         params = tk.Text(win, height=7, bg=PANEL, fg=FG, insertbackground=FG, bd=0, font=MONO, padx=8, pady=6)
         params.pack(fill="both", expand=False, padx=14, pady=(0, 8))
 
+        test_status = tk.StringVar()
+        test_row = tk.Frame(win, bg=BG)
+        test_row.pack(fill="x", padx=14, pady=(6, 0), after=fields["key"])
+        test_buttons = []
+        test_results = {}
+
+        def read_provider():
+            obj = json.loads(params.get("1.0", "end").strip() or "{}")
+            if not isinstance(obj, dict):
+                raise ValueError("附加参数必须是 JSON 对象")
+            return {k: e.get().strip() for k, e in fields.items()} | {"params": obj}
+
+        def run_test(image):
+            try:
+                prov = read_provider()
+                model_connection(prov)
+                if not prov["model"]:
+                    raise ValueError("请填写模型名")
+            except ValueError as ex:
+                test_status.set(str(ex))
+                return
+            name = pname.get()
+            test_status.set("正在测试图片…" if image else "正在测试文字…")
+            for button in test_buttons:
+                button.config(state="disabled")
+
+            def finish(message, capability):
+                if not win.winfo_exists():
+                    return
+                for button in test_buttons:
+                    button.config(state="normal")
+                if capability:
+                    test_results[name] = (prov, capability)
+                    saved = self.cfg["providers"].get(name)
+                    if saved is not None and all(saved.get(k, "" if k != "params" else {}) == v for k, v in prov.items()):
+                        saved["image_capability"] = capability
+                        self.refresh_providers()
+                        self.save_cfg()
+                try:
+                    if pname.get() == name and read_provider() == prov:
+                        test_status.set(message)
+                except ValueError:
+                    pass
+
+            def run():
+                try:
+                    result = test_model(prov, image)
+                except requests.Timeout:
+                    result = ("测试超时，请检查服务状态", None)
+                except requests.RequestException:
+                    result = ("连接失败，请检查地址、服务或代理", None)
+                except Exception as ex:
+                    log("模型测试出错: %s" % type(ex).__name__)
+                    result = ("测试失败，详情见日志", None)
+                self.q.put(("model_test", (finish, result)))
+
+            threading.Thread(target=run, daemon=True).start()
+
+        for title, image in (("测试文字", False), ("测试图片", True)):
+            button = tk.Button(test_row, text=title, bg=PANEL, fg=FG, bd=0, font=FONT_S,
+                               command=lambda image=image: run_test(image))
+            button.pack(side="left", padx=(0, 6))
+            test_buttons.append(button)
+        tk.Label(test_row, textvariable=test_status, bg=BG, fg=MUTED, font=FONT_S,
+                 anchor="w", wraplength=260).pack(side="left", fill="x", expand=True)
+
         def load_for(*_):
             p = self.cfg["providers"].get(pname.get(), {})
+            test_status.set("")
             for k, e in fields.items():
                 e.delete(0, "end")
                 e.insert(0, p.get(k, "") or "")
@@ -1899,22 +2206,28 @@ class PeiduApp:
 
         def save():
             try:
-                obj = json.loads(params.get("1.0", "end").strip() or "{}")
-                if not isinstance(obj, dict):
-                    raise ValueError("根节点必须是 JSON 对象")
-            except Exception as ex:
-                messagebox.showerror("附加请求参数有问题", str(ex), parent=win)
+                edited = read_provider()
+                model_connection(edited)
+                if not edited["model"]:
+                    raise ValueError("请填写模型名")
+            except ValueError as ex:
+                messagebox.showerror("服务设置有问题", str(ex), parent=win)
                 return
-            p = self.cfg["providers"].setdefault(pname.get(), {})
-            for k, e in fields.items():
-                p[k] = e.get().strip()
-            p["params"] = obj
             for label_, u in (("维基地址", wiki_var.get()), ("备用地址", fb_e.get())):
                 u = (u or "").strip()
                 if u and not u.lower().startswith(("http://", "https://")):
                     messagebox.showerror("地址不对", "%s 要以 http:// 或 https:// 开头：\n%s" % (label_, u),
                                          parent=win)
                     return
+            name = pname.get()
+            p = self.cfg["providers"].setdefault(name, {})
+            if any(p.get(k) != edited[k] for k in ("base", "model", "key", "params")):
+                p.pop("image_capability", None)
+            tested = test_results.get(name)
+            if tested and tested[0] == edited:
+                p["image_capability"] = tested[1]
+            p.update(edited)
+            self.refresh_providers()
             self.cfg["wiki_base"] = wiki_var.get().strip()
             self.cfg["wiki_fallback"] = fb_e.get().strip()
             self.cfg["wiki_proxy"] = proxy_e.get().strip()
@@ -1937,13 +2250,18 @@ class PeiduApp:
         win.geometry("540x%d" % min(need, self.root.winfo_screenheight() - 80))
 
     def refresh_providers(self):
-        names = list(self.cfg["providers"])
-        self.model_cb.configure(values=names)
-        if self.provider not in names:
-            self.provider = names[0]
-            self.cfg["default"] = self.provider
-            self.save_cfg()
-        self.model_var.set(self.provider)
+        providers = self.cfg["providers"]
+        names = list(providers)
+        suffixes = {"image": " · 支持图片", "text": " · 仅文字"}
+        self.model_cb.configure(values=[
+            name + suffixes.get(providers[name].get("image_capability"), "") for name in names
+        ])
+        if names:
+            if self.provider not in providers:
+                self.provider = names[0]
+                self.cfg["default"] = self.provider
+                self.save_cfg()
+            self.model_cb.current(names.index(self.provider))
 
     # ---------------- 提示词管理
     def reload_prompts(self):
@@ -2322,6 +2640,10 @@ class PeiduApp:
     def show(self):
         self.force_front()
 
+    def reopen(self):
+        self.new_topic()
+        self.show()
+
     def on_unmap(self, e):
         """点最小化时收进托盘，不留在任务栏（没托盘就老实留在任务栏）。"""
         try:
@@ -2351,7 +2673,7 @@ class PeiduApp:
             return lambda *a: self.root.after(0, fn)
 
         menu = pystray.Menu(
-            pystray.MenuItem("显示窗口", act(self.show), default=True),
+            pystray.MenuItem("显示窗口", act(self.reopen), default=True),
             pystray.MenuItem("取词提问", act(self.do_grab_text)),
             pystray.MenuItem("截图提问", act(self.do_grab_image)),
             pystray.Menu.SEPARATOR,
@@ -2398,8 +2720,8 @@ class PeiduApp:
                 os.remove(flag)
             except Exception:
                 pass
-            log("收到显示请求，弹窗")
-            self.show()
+            log("收到显示请求，开启新话题")
+            self.reopen()
         self.root.after(700, self.watch_show_request)
 
     # ---------------- 引用
@@ -2441,26 +2763,19 @@ class PeiduApp:
     def on_send(self):
         if self.busy:
             # 立刻解锁界面：卡在等服务器时，用户点「停止」不该继续显示「停止」
-            self.cancel_flag.set()
-            self.busy = False
-            self.send_btn.config(text="发送", bg=ACCENT)
-            self.status.config(text="已停止（后台连接会自己断）")
+            self.fail_turn("已停止，本轮未加入追问上下文")
             log("用户点了停止")
             return
         text = self.entry.get("1.0", "end").strip()
         quote, img = self.quote_text.strip(), self.quote_image
         if not text and not quote and not img:
             return
-        self.entry.delete("1.0", "end")
-        self.start_round(text, quote, img)
-        self.clear_quote()
+        if self.start_round(text, quote, img):
+            self.entry.delete("1.0", "end")
+            self.clear_quote()
 
     def start_round(self, question, quote, img):
         # 这一轮要不要先查维基（主界面的全局开关，不跟提示词走）
-        self.wiki_srcs = []
-        self.wiki_query = ""
-        self.wiki_img = None
-        self.wiki_label = ""
         is_formula = (self.current_prompt() or {}).get("name") == FORMULA_PROMPT["name"]
         # 截图转公式：只认截图。纯文字发过去，模型会把文字硬编成公式（用户实测「乱写」），
         # 所以这里直接拦掉、不发请求、不动 messages —— 显式失败，不猜。
@@ -2484,13 +2799,9 @@ class PeiduApp:
             self.status.config(text="维基：没开")
             log("维基档拦截：没开查维基，未发请求")
             return
-        if wiki_on:
-            q = (question or "").strip() or (quote or "").strip()
-            self.wiki_query = q.splitlines()[0][:80] if q else ""
-            if not self.wiki_query and img:
-                self.wiki_img = img[0]      # 没输入词：让模型看图提关键词，再去查   # 检索词别太长，取第一行
-        if not self.messages:
-            self.messages = [{"role": "system", "content": self.current_system()}]
+        wiki_q = (question.strip() or quote.strip()).splitlines()[:1] if wiki_on else []
+        wiki_q = wiki_q[0][:80] if wiki_q else ""
+        wiki_img = img[0] if wiki_on and not wiki_q and img else None
         tpl = (self.current_prompt().get("template") or "").strip()
         if tpl and is_formula and img:
             # 截图转公式：模板必须带上（图才是主体），用户打的字只当「补充要求」
@@ -2509,71 +2820,122 @@ class PeiduApp:
             parts.append("【问题】" + q)
             content = "\n\n".join(parts)
             shown = q
-        question = shown
         user_msg = {"role": "user", "content": content}
         if img:
             user_msg["content"] = [{"type": "text", "text": content},
                                    {"type": "image_url", "image_url": {"url": image_to_data_url(img[0])}}]
-            self.img_paths.append(img[1])
-            self.img_by_idx[len(self.messages)] = img[1]
-        self.messages.append(user_msg)
+        replace_pending = self.pending_turn is not None
+        self.pending_turn = {
+            "message": user_msg, "label": shown, "quote": quote,
+            "image_path": img[1] if img else None, "system": self.current_system(),
+            "formula": is_formula, "wiki_q": wiki_q, "wiki_img": wiki_img,
+            "partial": "", "failure": "",
+        }
+        if replace_pending:
+            self.replay_chat()
+        else:
+            self.show_pending_turn()
+        self.launch_turn()
+        return True
 
-        label = "我：" + question
-        if quote:
+    def show_pending_turn(self):
+        turn = self.pending_turn
+        label = "我：" + turn["label"]
+        if turn["quote"]:
+            quote = turn["quote"]
             label += "\n〔引用〕" + (quote[:70] + "…" if len(quote) > 70 else quote)
         self.append_chat(label, "user")
-        if img:
-            self.append_chat("〔截图〕" + os.path.basename(img[1]), "muted")
-            self.insert_shot(img[1])
+        if turn["image_path"]:
+            self.append_chat("〔截图〕" + os.path.basename(turn["image_path"]), "muted")
+            self.insert_shot(turn["image_path"])
         self.chat.configure(state="normal")
         self.chat.insert("end", "陪读：", "bot")
         self.stream_start = self.chat.index("end-1c")
+        if turn["partial"]:
+            self.chat.insert("end", turn["partial"], "bot")
+        if turn["failure"]:
+            self.chat.insert("end", "\n〔" + turn["failure"] + "〕\n", "err")
         self.chat.configure(state="disabled")
 
+    def launch_turn(self):
+        turn = self.pending_turn
+        prov = self.cfg["providers"].get(self.provider)
+        msgs = [{"role": "system", "content": turn["system"]},
+                *self.messages[1:], turn["message"]]
+        if prov and prov.get("image_capability") == "text" and any(
+            isinstance(m["content"], list) for m in msgs
+        ):
+            self.fail_turn("当前模型仅支持文字，请切换支持图片的模型后重试")
+            return
         self.busy = True
-        self.round_token = object()      # 这一轮的身份；停止后残留消息靠它丢弃
-        self.cancel_flag.clear()
+        turn["provider"] = self.provider
+        self.round_token = object()
+        self.cancel_flag = threading.Event()
         self.tokens = 0
         self.first_byte = False
         self.stream_buf = ""
+        self.wiki_srcs = []
+        self.wiki_label = ""
         self.t0 = time.time()
+        self.retry_btn.pack_forget()
         self.send_btn.config(text="停止", bg=STOP_BG)
         self.status.config(text="思考中…")
-        threading.Thread(target=self.worker, args=(self.round_token,), daemon=True).start()
+        threading.Thread(
+            target=self.worker,
+            args=(self.round_token, self.cancel_flag, prov, msgs, turn["wiki_q"], turn["wiki_img"]),
+            daemon=True,
+        ).start()
+
+    def retry_turn(self):
+        if self.busy or not self.pending_turn:
+            return
+        self.pending_turn.update(partial="", failure="")
+        self.chat.configure(state="normal")
+        self.chat.delete(self.stream_start, "end")
+        self.chat.configure(state="disabled")
+        self.launch_turn()
+
+    def show_retry(self, message):
+        self.retry_btn.pack(side="right", padx=(0, 8), before=self.status)
+        self.status.config(text=message)
+
+    def fail_turn(self, message):
+        self.cancel_flag.set()
+        self.round_token = None
+        self.busy = False
+        self.send_btn.config(text="发送", bg=ACCENT)
+        if self.pending_turn:
+            self.pending_turn["failure"] = message
+            self.chat.configure(state="normal")
+            self.chat.insert("end", "\n〔" + message + "〕\n", "err")
+            self.chat.see("end")
+            self.chat.configure(state="disabled")
+            self.show_retry(message)
+        else:
+            self.status.config(text=message)
 
     def emit(self, token, kind, data):
         """把消息投给主线程；token 不是当前这轮就丢掉——用户点了停止又立刻提问时，
         上一轮的 chunk 不能画到新一轮的框里。"""
         if token is not None and token is not getattr(self, "round_token", None):
             return
-        self.q.put((kind, data))
+        self.q.put(("round", (token, kind, data)))
 
-    def worker(self, token=None):
+    def worker(self, token, cancel_flag, prov, msgs, wiki_q, wiki_img):
         t_req = time.time()
         try:
-            self._worker_body(t_req, token)
+            self._worker_body(t_req, token, cancel_flag, prov, msgs, wiki_q, wiki_img)
         except Exception as ex:          # 线程里任何异常都必须回主线程，否则界面永远停在「停止」
             log("请求失败: %r（%.1fs）" % (ex, time.time() - t_req))
             self.emit(token, "error", repr(ex))
 
-    def _worker_body(self, t_req, token=None):
-        prov = self.cfg["providers"].get(self.provider)
+    def _worker_body(self, t_req, token, cancel_flag, prov, msgs, wiki_q, wiki_img):
+        if cancel_flag.is_set():
+            return
         if not prov:
             self.emit(token, "error", "没有配置模型服务")
             return
-        base = prov["base"].rstrip("/")
-        url = base + ("/chat/completions" if base.endswith("/v1") else "/v1/chat/completions")
-        # localhost 在这台机器上会先试 IPv6(::1) 再退回 127.0.0.1，白等 2 秒；
-        # 本地/内网地址也不该走系统代理（HTTP_PROXY 一开，请求会绕到 socks 上去）
-        host = urlsplit(url).hostname or ""
-        local = (host in ("localhost", "127.0.0.1", "::1")
-                 or host.startswith(("192.168.", "10.", "172.")))
-        if host == "localhost":
-            url = url.replace("//localhost", "//127.0.0.1")
-        proxies = {"http": None, "https": None} if local else None
-        msgs = self.messages
-        wiki_q = getattr(self, "wiki_query", "")
-        wiki_img = getattr(self, "wiki_img", None)
+        url, headers, proxies = model_connection(prov)
         if wiki_img is not None and not wiki_q:
             self.emit(token, "status", "看图提关键词…")
             try:
@@ -2585,7 +2947,7 @@ class PeiduApp:
                 log("提炼关键词失败: %r" % ex)
             if kws:
                 self.emit(token, "status", "关键词：" + "、".join(kws[:4]))
-        if wiki_q:
+        if wiki_q and not cancel_flag.is_set():
             self.emit(token, "status", "查维基…")
             ctx, srcs, label = "", [], ""
             try:
@@ -2596,7 +2958,7 @@ class PeiduApp:
             except Exception as ex:
                 log("维基检索失败: %r" % ex)
             if ctx:
-                msgs = [dict(m) for m in self.messages]      # 只改本次请求，历史里不留资料
+                msgs = [dict(m) for m in msgs]      # 只改本次请求，历史里不留资料
                 last = msgs[-1]
                 if isinstance(last.get("content"), str):
                     last["content"] = ctx + "\n\n" + last["content"]
@@ -2607,14 +2969,14 @@ class PeiduApp:
                             x["text"] = ctx + "\n\n" + x.get("text", "")
                             break
                     last["content"] = parts
-                self.wiki_srcs = srcs
-                self.wiki_label = label
+                self.emit(token, "wiki_sources", (srcs, label))
                 self.emit(token, "status", "维基 %d 条 · %s · 思考中…" % (len(srcs), label))
             else:
                 self.emit(token, "status", "维基没查到，按常识回答")
-        payload = {"model": prov["model"], "messages": msgs, "stream": True, "temperature": 0.7}
-        payload.update(prov.get("params") or {})
-        headers = {"Authorization": "Bearer " + prov.get("key", ""), "Content-Type": "application/json"}
+        if cancel_flag.is_set():
+            return
+        payload = {"temperature": 0.7, **(prov.get("params") or {}),
+                   "model": prov["model"], "messages": msgs, "stream": True}
         buf = ""
         first = None
         log("请求: %s model=%s msgs=%d" % (url, prov.get("model"), len(msgs)))
@@ -2623,10 +2985,13 @@ class PeiduApp:
             if resp.status_code != 200:
                 body = resp.text[:300]
                 log("请求: HTTP %s %s" % (resp.status_code, body[:200]))
-                self.emit(token, "error", "HTTP %s: %s" % (resp.status_code, body))
+                if image_unsupported(body):
+                    self.emit(token, "error", "模型无法读取图片，请切换支持图片的模型后重试")
+                else:
+                    self.emit(token, "error", "HTTP %s: %s" % (resp.status_code, body))
                 return
             for raw in resp.iter_lines(decode_unicode=False):
-                if self.cancel_flag.is_set():
+                if cancel_flag.is_set():
                     log("请求: 已取消（%.1fs，%d 字）" % (time.time() - t_req, len(buf)))
                     break
                 if not raw:
@@ -2643,6 +3008,11 @@ class PeiduApp:
                     obj = json.loads(data)
                 except Exception:
                     continue
+                if obj.get("error"):
+                    detail = obj["error"]
+                    message = str(detail.get("message", detail) if isinstance(detail, dict) else detail)[:300]
+                    self.emit(token, "error", message)
+                    return
                 ch = obj.get("choices") or []
                 if not ch:
                     continue
@@ -2658,12 +3028,20 @@ class PeiduApp:
                     self.emit(token, "usage", usage.get("completion_tokens") or 0)
         log("请求: 完成 %.1fs %d 字%s" % (time.time() - t_req, len(buf),
                                      "" if first is None else "（首包 %.2fs）" % first))
-        self.emit(token, "done", buf)
+        if not cancel_flag.is_set():
+            if buf.strip():
+                self.emit(token, "done", buf)
+            else:
+                self.emit(token, "error", "模型没有返回正文，可以重试")
 
     def pump(self):
         try:
             while True:
                 kind, data = self.q.get_nowait()
+                if kind == "round":
+                    token, kind, data = data
+                    if token is not self.round_token:
+                        continue
                 try:
                     self.dispatch(kind, data)
                 except Exception as ex:
@@ -2671,35 +3049,36 @@ class PeiduApp:
                     # 用户看到的就是「画面停住了」，日志里也什么都没有。
                     log("界面处理异常(%s): %r" % (kind, ex))
                     if kind in ("chunk", "done", "error"):
-                        self.busy = False
-                        self.send_btn.config(text="发送", bg=ACCENT)
-                        self.status.config(text="界面出错，详情见 peidu.log")
+                        self.fail_turn("界面出错，详情见 peidu.log")
         except queue.Empty:
             pass
         finally:
             self.root.after(60, self.pump)
 
     def dispatch(self, kind, data):
-        if kind == "chunk":
+        if kind == "model_test":
+            finish, result = data
+            finish(*result)
+        elif kind == "chunk":
             self.first_byte = True
             self.stream_buf = data
+            self.pending_turn["partial"] = data
             self.render_stream(data)
+        elif kind == "wiki_sources":
+            self.wiki_srcs, self.wiki_label = data
         elif kind == "usage":
             self.tokens = data
         elif kind == "done":
             self.finish_round(data)
         elif kind == "error":
-            self.chat.configure(state="normal")
-            self.chat.insert("end", "\n[出错] " + str(data), "err")
-            self.chat.configure(state="disabled")
-            self.status.config(text="出错：" + str(data)[:60])
-            self.busy = False
-            self.send_btn.config(text="发送", bg=ACCENT)
+            self.fail_turn(str(data))
         elif kind == "status":
             self.status.config(text=str(data))
         elif kind == "grab_done":
-            text, info = data
-            self.finish_grab_text(text, info)
+            topic, text, info = data
+            self.grabbing = False
+            if topic is self.topic_token:
+                self.finish_grab_text(text, info)
         elif kind == "hotkey":
             if getattr(self, "suppress_hotkeys", False):
                 return
@@ -2727,12 +3106,14 @@ class PeiduApp:
         # 不先 show：抢焦点会让 Ctrl+C 落到自己窗口上，取到的就是旧内容
         if getattr(self, "grabbing", False):
             return                      # 上一次还没取完，连按不叠加
+        self.new_topic()
+        topic = self.topic_token
         self.grabbing = True
         self.status.config(text="取词中…")
         try:
-            self.grab_target = int(user32.GetForegroundWindow() or 0)   # 热键那一刻的前台窗口
+            target = int(user32.GetForegroundWindow() or 0)   # 热键那一刻的前台窗口
         except Exception:
-            self.grab_target = 0
+            target = 0
 
         def job():
             try:
@@ -2742,23 +3123,22 @@ class PeiduApp:
                     log("取词: 修饰键一直没松开，已强制 keyup 后继续 fg=%s" % fg)
                 if not ok:
                     log("取词: 跳过，强制放开后修饰键仍显示按下 fg=%s" % fg)
-                    self.q.put(("grab_done", ("", {"why": "按键没松开", "tries": 0, "ms": 0})))
+                    self.q.put(("grab_done", (topic, "", {"why": "按键没松开", "tries": 0, "ms": 0})))
                     return
                 time.sleep(0.06)        # 让目标程序先把热键的 keyup 处理完
                 # 上一次失败可能把陪读自己弹到了前面：先把焦点还回目标窗口再复制
-                tgt = getattr(self, "grab_target", 0)
                 now = user32.GetForegroundWindow()
-                if tgt and now != tgt and user32.IsWindow(tgt):
-                    back = set_foreground(tgt)
+                if topic is self.topic_token and target and now != target and user32.IsWindow(target):
+                    back = set_foreground(target)
                     log("取词: 焦点不在目标窗口（now=%s），还焦点=%s" % (now, back))
                     time.sleep(0.08)
-                text, info = grab_selection()
+                text, info = grab_selection() if topic is self.topic_token else ("", {})
                 log("取词: %s %s fg=%s copy_fg=%s" % (
                     "OK" if text.strip() else "失败", info, fg, fg_desc()))
-                self.q.put(("grab_done", (text, info)))
+                self.q.put(("grab_done", (topic, text, info)))
             except Exception as ex:
                 log("取词线程异常: %r" % (ex,))
-                self.q.put(("grab_done", ("", {"why": "内部异常", "tries": 0, "ms": 0})))
+                self.q.put(("grab_done", (topic, "", {"why": "内部异常", "tries": 0, "ms": 0})))
 
         threading.Thread(target=job, daemon=True).start()
 
@@ -2773,7 +3153,6 @@ class PeiduApp:
         return False
 
     def finish_grab_text(self, text="", info=None):
-        self.grabbing = False
         info = info or {}
         text = text or ""
         if not text.strip():
@@ -2799,14 +3178,23 @@ class PeiduApp:
             self.entry.focus_set()
 
     def do_grab_image(self):
-        self.root.withdraw()      # 截图时先让开，抓完再 show()；这里必须真隐藏，不能只最小化
-        self.root.after(160, lambda: RegionPicker(self.root, self.on_region))
+        self.new_topic()
+        topic = self.topic_token
+        self.root.withdraw()
+
+        def finish(result):
+            if topic is self.topic_token:
+                self.region_picker = None
+                self.on_region(result)
+
+        def pick():
+            if topic is self.topic_token:
+                self.region_picker = RegionPicker(self.root, finish)
+
+        self.root.after(160, pick)
 
     def grab_formula(self):
         """一键截图转公式：切到「截图转公式」档再框选，框完自动发（AutoImg 开的时候）。"""
-        if self.busy:
-            self.status.config(text="等这一轮答完再截")
-            return
         name = FORMULA_PROMPT["name"]
         if name not in [p.get("name") for p in self.prompts]:
             self.prompts = _with_formula(list(self.prompts))
@@ -2836,26 +3224,35 @@ class PeiduApp:
         self.chat.see("end")
         self.chat.configure(state="disabled")
 
+    def show_sources(self, source):
+        if source:
+            entries, label = source
+            self.append_chat("〔维基·" + label + "〕" + " · ".join(title for title, _ in entries), "muted")
+
     def finish_round(self, text):
+        turn = self.pending_turn
         self.chat.configure(state="normal")
         self.chat.delete(self.stream_start, "end")
         self.insert_markdown(text, "bot")
         self.chat.configure(state="disabled")
-        if text.strip():
-            self.messages.append({"role": "assistant", "content": text})
-        if self.prompt_name == FORMULA_PROMPT["name"]:
-            self._autocopy_latex(text)
-        srcs = getattr(self, "wiki_srcs", [])
-        if srcs:
-            head = "〔维基·官方〕" if getattr(self, "wiki_label", "") == "官方维基" else "〔维基〕"
-            self.append_chat(head + " · ".join(srcs), "muted")
-            self.wiki_srcs = []
-            self.wiki_label = ""
-        dt = time.time() - self.t0
-        self.status.config(text="%s · %.1fs · %s tokens" % (self.provider, dt, self.tokens or "?"))
+        if not self.messages:
+            self.messages = [{"role": "system", "content": turn["system"]}]
+        if turn["image_path"]:
+            self.img_by_idx[len(self.messages)] = turn["image_path"]
+        self.messages.extend((turn["message"], {"role": "assistant", "content": text}))
+        if self.wiki_srcs:
+            source = (self.wiki_srcs, self.wiki_label)
+            self.turn_sources[len(self.messages) - 1] = source
+            self.show_sources(source)
+        self.pending_turn = None
+        self.round_token = None
         self.busy = False
         self.first_byte = False
         self.send_btn.config(text="发送", bg=ACCENT)
+        if turn["formula"]:
+            self._autocopy_latex(text)
+        dt = time.time() - self.t0
+        self.status.config(text="%s · %.1fs · %s tokens" % (turn["provider"], dt, self.tokens or "?"))
 
     def math_photo(self, expr, display=False):
         """公式 → PhotoImage。按表达式/颜色/字号缓存，换主题颜色变了就重渲染。"""
@@ -3049,13 +3446,24 @@ class PeiduApp:
 
     # ---------------- 其它
     def new_topic(self):
-        if getattr(self, "busy", False):
-            # 忙的时候清空对话，会让 finish_round 写到一个已经不存在的位置，
-            # 界面看起来就是「停住了」——先让用户停掉这一轮
-            self.status.config(text="等这一轮答完（或点「停止」）再新建话题")
-            return
+        self.topic_token = object()
+        if self.region_picker is not None:
+            self.region_picker.finish(None)
+            self.region_picker = None
+        self.cancel_flag.set()
+        self.round_token = None
+        self.busy = False
+        self.first_byte = False
+        self.stream_start = None
+        self.stream_buf = ""
+        self.wiki_srcs = []
+        self.wiki_label = ""
         self.messages = []
-        self.img_paths = []
+        self.pending_turn = None
+        self.turn_sources = {}
+        self.note_id = uuid.uuid4().hex
+        self.note_path = None
+        self.retry_btn.pack_forget()
         self.img_by_idx = {}
         self.chat_imgs = []
         self.shot_at = {}
@@ -3064,6 +3472,9 @@ class PeiduApp:
         self.chat.delete("1.0", "end")
         self.chat.configure(state="disabled")
         self.clear_quote()
+        self._thumb = None
+        self.entry.delete("1.0", "end")
+        self.send_btn.config(text="发送", bg=ACCENT)
         self.status.config(text="新话题")
 
     def save_note(self):
@@ -3073,12 +3484,14 @@ class PeiduApp:
             return
         try:
             d = self.cfg.get("save_dir") or os.path.join(APP_DIR, "notes")
+            path = self.note_path or os.path.abspath(os.path.join(d, time.strftime("%Y-%m-%d") + ".md"))
+            d = os.path.dirname(path)
             os.makedirs(d, exist_ok=True)
-            path = os.path.join(d, time.strftime("%Y-%m-%d") + ".md")
             attach_dir = os.path.join(d, "attachments")
             by_idx = getattr(self, "img_by_idx", {}) or {}
-            pending = list(getattr(self, "img_paths", []) or [])
-            out = ["\n## %s 陪读 · %s · %s\n" % (time.strftime("%H:%M"), self.provider, self.prompt_name)]
+            start = "<!-- peidu:%s -->" % self.note_id
+            end = "<!-- /peidu:%s -->" % self.note_id
+            out = [start, "## %s 陪读 · %s · %s\n" % (time.strftime("%H:%M"), self.provider, self.prompt_name)]
             for idx, m in enumerate(self.messages):
                 if m["role"] not in ("user", "assistant"):
                     continue
@@ -3096,7 +3509,7 @@ class PeiduApp:
                     if quote:
                         out.append("> " + "\n> ".join(quote.splitlines()) + "\n")
                     if img:
-                        src = by_idx.get(idx) or (pending.pop(0) if pending else "")
+                        src = by_idx.get(idx)
                         if src and os.path.exists(src):
                             name = self.img_saved.get(src)
                             if not name:
@@ -3114,11 +3527,58 @@ class PeiduApp:
                     out.append("**问：** " + (question or "这段讲的什么？") + "\n")
                 else:
                     out.append("**答：**\n\n" + txt.strip() + "\n")
-            with open(path, "a", encoding="utf-8") as f:
-                f.write("\n".join(out))
-            self.status.config(text="已存到 " + path)
+                    source = self.turn_sources.get(idx)
+                    if source:
+                        entries, label = source
+                        links = ["[%s](<%s>)" % (re.sub(r"([\[\]])", r"\\\1", title), href)
+                                 for title, href in entries]
+                        out.append("**维基来源（%s）** %s\n" % (label, " · ".join(links)))
+            out.append(end)
+            updated = write_note_section(path, start, end, "\n".join(out))
+            self.note_path = path
+            self.status.config(text=("已更新 " if updated else "已存到 ") + path)
         except Exception as ex:
             self.status.config(text="存笔记失败：" + str(ex)[:60])
+
+
+def write_note_section(path, start, end, section):
+    def read():
+        try:
+            with open(path, encoding="utf-8", newline="") as file:
+                return file.read()
+        except FileNotFoundError:
+            return None
+
+    original = read()
+    content = original or ""
+    newline = "\r\n" if "\r\n" in content else "\n"
+    section = section.replace("\n", newline)
+    begin = content.find(start)
+    finish = content.find(end, begin + len(start)) if begin >= 0 else -1
+    if (begin >= 0) != (finish >= 0) or (begin < 0 and end in content):
+        raise ValueError("笔记中的陪读标记已损坏")
+    if begin >= 0:
+        heading = re.search(r"(?m)^## [^\r\n]*陪读[^\r\n]*", content[begin:finish])
+        if heading:
+            section = re.sub(r"(?m)^## [^\r\n]*陪读[^\r\n]*", lambda _: heading.group(0), section, count=1)
+        content = content[:begin] + section + content[finish + len(end):]
+    else:
+        separator = newline * 2 if content and not content.endswith(newline) else newline if content else ""
+        content += separator + section + newline
+    if content != original:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="", dir=os.path.dirname(path),
+                                         prefix=".peidu-", suffix=".tmp", delete=False) as temp:
+            try:
+                temp.write(content)
+                temp.close()
+                if read() != original:
+                    raise OSError("笔记刚有改动，请再点一次保存")
+                os.replace(temp.name, path)
+            finally:
+                temp.close()
+                if os.path.exists(temp.name):
+                    os.unlink(temp.name)
+    return begin >= 0
 
 
 # ---------------------------------------------------------------- 启动
@@ -3201,9 +3661,14 @@ def main():
         out = os.path.join(APP_DIR, "selftest.txt")
         try:
             lines = []
-            for expr in ("a^2 + b^2 = c^2", "v_{Ax} × 常数"):
+            for expr in ("a^2 + b^2 = c^2", "v_{Ax} × 常数",
+                         r"A=\begin{pmatrix}1&-2\\x&4\end{pmatrix}",
+                         r"f(x)=\begin{cases}x^2& x\geq 0\\-x& x<0\end{cases}",
+                         r"\begin{aligned}2x&=4\\x&=2\end{aligned}"):
                 p = _math_png(expr, "#e6e6e6", 11, 120, 480, "#1e1f22")
-                lines.append("%s -> %s (%s bytes)" % (expr, p, os.path.getsize(p) if p else 0))
+                if not p or not os.path.getsize(p):
+                    raise RuntimeError("公式没有渲染: " + expr)
+                lines.append("%s -> %s (%s bytes)" % (expr, p, os.path.getsize(p)))
             with open(out, "w", encoding="utf-8") as f:
                 f.write("ok\n" + "\n".join(lines) + "\n")
         except Exception:
